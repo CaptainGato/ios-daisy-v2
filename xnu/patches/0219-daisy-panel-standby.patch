@@ -1,0 +1,123 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -138,6 +138,8 @@
+ static int daisy_hid;
+ static int daisy_wled;
+ static int daisy_wled_wopt;
++static int daisy_wled_lvlarg;
++static unsigned daisy_wled_lvl = 0x0100u;
+ static uint32_t qup_last_bus_error, qup_last_error;
+ 
+ static uint32_t
+@@ -1587,6 +1589,37 @@
+ }
+ 
+ /*
++ * Panel backlight for the display power state (daisywledw=1), in the order the Android qpnp-wled driver uses:
++ * on = set the level, then enable the module (0xd846 bit 7); off = disable the module. The level is
++ * daisywledlvl (default 0x0100, about 6 %). Called from the framebuffer power request (SweetFramebuffer.cpp).
++ */
++extern int vince_pmic_read(unsigned ppid, unsigned reg, uint8_t *val);
++void vince_wled_panel(int on);
++
++void
++vince_wled_panel(int on)
++{
++	int e = 0;
++	uint8_t en = 0, lo = 0, hi = 0;
++
++	if (!daisy_wled_wopt) {
++		return;
++	}
++	if (on) {
++		e += daisy_wled_set_level(daisy_wled_lvl);
++		e += daisy_wled_write(0x3d8, 0x46, 0x80) ? 1 : 0;
++	} else {
++		e += daisy_wled_write(0x3d8, 0x46, 0x00) ? 1 : 0;
++	}
++	in_sleep(&touch_chan, 20);
++	(void)vince_pmic_read(0x3d8, 0x46, &en);
++	(void)vince_pmic_read(0x3d9, 0x57, &lo);
++	(void)vince_pmic_read(0x3d9, 0x58, &hi);
++	printf("DAISY WLED PANEL %s: werr %d en %02x lvl %02x%02x\n", on ? "on" : "off", e,
++	    (unsigned)en, (unsigned)hi, (unsigned)lo);
++}
++
++/*
+  * daisywled=1: read-only dump of the PMI8950 WLED (SID 3: control page 0xd8, sink page 0xd9) through the
+  * observer channels, with the arbiter owner of each page. Nothing is written. It runs from its own thread
+  * 8 s after start and repeats twice, 25 s apart, so the console can be photographed.
+@@ -1642,28 +1675,7 @@
+ 	(void)result;
+ 	in_sleep(&touch_chan, 8000);
+ 	if (daisy_wled_wopt) {
+-		/* habilitación del modulador (Android lo pone a 0x80 con brillo > 0), una sola vez */
+-		int re = daisy_wled_write(0x3d8, 0x46, 0x80);
+-		uint8_t be = 0;
+-		int qe = vince_pmic_read(0x3d8, 0x46, &be);
+-		printf("DAISY WLED EN: w %d d846 %02x(q%d)\n", re, (unsigned)be, qe);
+-		/* three WLED strings (Android moves all three), stepped levels so the effect is visible:
+-		 * 0x0800 for ~20 s, 0x0200 for ~20 s, 0x0100 for ~20 s. Written every 2 s with read-back. */
+-		for (unsigned i = 0; i < 30; i++) {
+-			unsigned lvl = i < 10 ? 0x0800u : (i < 20 ? 0x0200u : 0x0100u);
+-			int w = daisy_wled_set_level(lvl);
+-			uint8_t rl[3] = { 0, 0, 0 }, rh[3] = { 0, 0, 0 };
+-			static const uint8_t sreg[3] = { 0x57, 0x67, 0x77 };
+-
+-			for (unsigned k = 0; k < 3; k++) {
+-				(void)vince_pmic_read(0x3d9, sreg[k], &rl[k]);
+-				(void)vince_pmic_read(0x3d9, (uint8_t)(sreg[k] + 1), &rh[k]);
+-			}
+-			printf("DAISY WLED LOOP %u lvl %04x: werr %d rb %02x%02x %02x%02x %02x%02x\n",
+-			    i, lvl, w, (unsigned)rh[0], (unsigned)rl[0], (unsigned)rh[1], (unsigned)rl[1],
+-			    (unsigned)rh[2], (unsigned)rl[2]);
+-			in_sleep(&touch_chan, 2000);
+-		}
++		vince_wled_panel(1);    /* fixed level at start; display power requests keep it in sync */
+ 	}
+ 	for (unsigned pass = 0; pass < 3; pass++) {
+ 		if (pass) {
+@@ -1695,6 +1707,10 @@
+ 	(void)PE_parse_boot_argn("daisytouch_gpio", &daisy_gpio, sizeof(daisy_gpio));
+ 	(void)PE_parse_boot_argn("daisywled", &daisy_wled, sizeof(daisy_wled));
+ 	(void)PE_parse_boot_argn("daisywledw", &daisy_wled_wopt, sizeof(daisy_wled_wopt));
++	if (PE_parse_boot_argn("daisywledlvl", &daisy_wled_lvlarg, sizeof(daisy_wled_lvlarg)) &&
++	    daisy_wled_lvlarg >= 16 && daisy_wled_lvlarg <= 4095) {
++		daisy_wled_lvl = (unsigned)daisy_wled_lvlarg;
++	}
+ 	if (daisy_wled) {
+ 		thread_t wled_thread;
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -861,6 +861,7 @@
+ static uint64_t sweet_fb_last0[64], sweet_fb_last1[64];
+ static bool sweet_fb_seen[64];
+ static uint16_t sweet_fb_nval[64];
++extern "C" void vince_wled_panel(int on);
+ 
+ IOReturn
+ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+@@ -926,14 +927,20 @@
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			bool changed = false;
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
++				changed = true;
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			if (changed) {
++				/* LCD panel: black pixels still light the backlight, so switch the WLED as well */
++				vince_wled_panel(off ? 0 : 1);
++			}
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:

@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -1560,6 +1560,33 @@
+ }
+ 
+ /*
++ * Same sequence as the Android qpnp-wled driver (qpnp_wled_set_level): for each of the three strings write the
++ * LSB then the MSB of the 12-bit level, then toggle the sink SYNC register (0xd947: 0x0f, then 0x00) so the
++ * controller latches the new value. 0.4 % of 4095 (16) is the hardware lower limit for a non-zero level.
++ */
++static int
++daisy_wled_set_level(unsigned level)
++{
++	static const uint8_t sreg[3] = { 0x57, 0x67, 0x77 };
++	int e = 0;
++
++	if (level > 0xfffu) {
++		level = 0xfffu;
++	}
++	if (level > 0 && level < 16u) {
++		level = 16u;
++	}
++	for (unsigned k = 0; k < 3; k++) {
++		e += daisy_wled_write(0x3d9, sreg[k], (uint8_t)(level & 0xffu)) ? 1 : 0;
++		e += daisy_wled_write(0x3d9, (uint8_t)(sreg[k] + 1), (uint8_t)((level >> 8) & 0x0fu)) ? 1 : 0;
++	}
++	e += daisy_wled_write(0x3d9, 0x47, 0x0f) ? 1 : 0;
++	in_sleep(&touch_chan, 1);
++	e += daisy_wled_write(0x3d9, 0x47, 0x00) ? 1 : 0;
++	return e;
++}
++
++/*
+  * daisywled=1: read-only dump of the PMI8950 WLED (SID 3: control page 0xd8, sink page 0xd9) through the
+  * observer channels, with the arbiter owner of each page. Nothing is written. It runs from its own thread
+  * 8 s after start and repeats twice, 25 s apart, so the console can be photographed.
+@@ -1624,14 +1651,11 @@
+ 		 * 0x0800 for ~20 s, 0x0200 for ~20 s, 0x0100 for ~20 s. Written every 2 s with read-back. */
+ 		for (unsigned i = 0; i < 30; i++) {
+ 			unsigned lvl = i < 10 ? 0x0800u : (i < 20 ? 0x0200u : 0x0100u);
+-			uint8_t lo = (uint8_t)(lvl & 0xffu), hi = (uint8_t)(lvl >> 8);
+-			int w = 0;
++			int w = daisy_wled_set_level(lvl);
+ 			uint8_t rl[3] = { 0, 0, 0 }, rh[3] = { 0, 0, 0 };
+ 			static const uint8_t sreg[3] = { 0x57, 0x67, 0x77 };
+ 
+ 			for (unsigned k = 0; k < 3; k++) {
+-				w += daisy_wled_write(0x3d9, sreg[k], lo) ? 1 : 0;
+-				w += daisy_wled_write(0x3d9, (uint8_t)(sreg[k] + 1), hi) ? 1 : 0;
+ 				(void)vince_pmic_read(0x3d9, sreg[k], &rl[k]);
+ 				(void)vince_pmic_read(0x3d9, (uint8_t)(sreg[k] + 1), &rh[k]);
+ 			}

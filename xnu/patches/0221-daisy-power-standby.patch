@@ -1,0 +1,169 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -141,6 +141,10 @@
+ static int daisy_wled_lvlarg;
+ static unsigned daisy_wled_lvl = 0x0100u;
+ static int daisy_wled_test;
++static int daisy_poweroff, daisy_standby, daisy_in_halt;
++static uint32_t daisy_cpu_cfg_run;
++extern void delay(int usec);
++extern int (*PE_halt_restart)(unsigned int type);
+ static uint32_t qup_last_bus_error, qup_last_error;
+ 
+ static uint32_t
+@@ -1557,7 +1561,11 @@
+ 			r = 0;
+ 			break;
+ 		}
+-		in_sleep(&touch_chan, 1);
++		if (daisy_in_halt) {
++			delay(100);     /* final halt: interrupts may be off, never sleep */
++		} else {
++			in_sleep(&touch_chan, 1);
++		}
+ 	}
+ 	return r;
+ }
+@@ -1589,6 +1597,122 @@
+ 	return e;
+ }
+ 
++extern int vince_pmic_read(unsigned ppid, unsigned reg, uint8_t *val);
++
++/*
++ * daisystandby=1: while the display is off, run cluster 0 (the boot CPU) at GPLL0/8 = 100 MHz instead of the 800 MHz
++ * LK leaves (same mux and UPDATE sequence as vince_cluster1_clock; the source and the voltage are not changed).
++ * Only acts when the mux is in the known state: source GPLL0 (4), divider 1.
++ */
++static void
++daisy_cpu_standby(int low)
++{
++	static vm_offset_t c0;
++	volatile uint32_t *cmd, *cfg;
++	uint32_t cur, want;
++	int i = 0;
++
++	if (!daisy_standby) {
++		return;
++	}
++	if (!c0) {
++		c0 = ml_io_map(0x0b111000, 0x1000);
++		if (!c0) {
++			printf("DAISY CLK: mux mapping failed\n");
++			return;
++		}
++	}
++	cmd = (volatile uint32_t *)(c0 + 0x50);
++	cfg = (volatile uint32_t *)(c0 + 0x54);
++	cur = *cfg;
++	if (!daisy_cpu_cfg_run) {
++		if (((cur >> 8) & 7) != 4 || (cur & 0x1fu) > 1) {
++			printf("DAISY CLK: c0 mux %#x, left alone\n", cur);
++			return;
++		}
++		daisy_cpu_cfg_run = cur;
++	}
++	want = low ? ((daisy_cpu_cfg_run & ~0x1fu) | 0xfu) : daisy_cpu_cfg_run;
++	if (cur == want) {
++		return;
++	}
++	*cfg = want;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*cmd = *cmd | 1;                /* UPDATE */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	while ((*cmd & 1) && i++ < 1000) {
++		delay(1);
++	}
++	printf("DAISY CLK: c0 mux %#x -> %#x%s\n", cur, *cfg, (*cmd & 1) ? ", update stuck" : "");
++}
++
++/*
++ * daisypoweroff=1: real power off. PE_halt_restart is empty in this port, so after the orderly halt (0113) the CPU just
++ * stops. Same sequence as Android (qpnp_pon_ps_hold_reset_config on the PM8953 PON, PPID 0x008, and the PMI8950 PON,
++ * PPID 0x208, then PS_HOLD at 0x004ab000 driven low). Only kPEHaltCPU (0) is handled: restart and panic stay as they were.
++ * Busy waits only: the interrupts may be off at this point.
++ */
++static int
++daisy_pon_type(unsigned ppid, uint8_t type)
++{
++	uint8_t st = 0, rev = 0, v = 0;
++	unsigned en_reg;
++	int e = 0;
++
++	if (vince_pmic_read(ppid, 0x05, &st) || vince_pmic_read(ppid, 0x01, &rev)) {
++		return -1;
++	}
++	if (st != 1 && st != 2 && st != 4 && st != 5) {
++		return -2;                      /* not a PON peripheral */
++	}
++	en_reg = ((st == 1 || st == 2) && rev == 0) ? 0x5au : 0x5bu;
++	if (vince_pmic_read(ppid, en_reg, &v)) {
++		return -3;
++	}
++	e += daisy_wled_write((uint16_t)ppid, (uint8_t)en_reg, (uint8_t)(v & 0x7fu)) ? 1 : 0;
++	delay(1000);
++	if (vince_pmic_read(ppid, 0x5a, &v)) {
++		return -4;
++	}
++	e += daisy_wled_write((uint16_t)ppid, 0x5a, (uint8_t)((v & 0xf0u) | (type & 0x0fu))) ? 1 : 0;
++	delay(1000);
++	if (vince_pmic_read(ppid, en_reg, &v)) {
++		return -5;
++	}
++	e += daisy_wled_write((uint16_t)ppid, (uint8_t)en_reg, (uint8_t)(v | 0x80u)) ? 1 : 0;
++	return e;
++}
++
++static int
++daisy_halt_restart(unsigned int type)
++{
++	vm_offset_t ps;
++	int a, b;
++
++	if (type != 0) {                        /* 0 = kPEHaltCPU */
++		return -1;
++	}
++	daisy_in_halt = 1;
++	printf("DAISY POWER: halting, asking the PMIC to shut down\n");
++	if (daisy_wled_wopt) {
++		(void)daisy_wled_write(0x3d8, 0x46, 0x00);      /* backlight off */
++	}
++	a = daisy_pon_type(0x008, 4);
++	b = daisy_pon_type(0x208, 4);
++	printf("DAISY POWER: PM8953 PON %d, PMI8950 PON %d\n", a, b);
++	ps = ml_io_map(0x004ab000, 0x1000);
++	if (!ps) {
++		printf("DAISY POWER: PS_HOLD mapping failed\n");
++		return -1;
++	}
++	delay(20000);
++	*(volatile uint32_t *)ps = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(3000000);
++	printf("DAISY POWER: the power off did not happen\n");
++	return -1;
++}
++
+ /*
+  * Panel backlight for the display power state (daisywledw=1), in the order the Android qpnp-wled driver uses:
+  * on = set the level, then enable the module (0xd846 bit 7); off = disable the module. The level is
+@@ -1603,6 +1727,7 @@
+ 	int e = 0;
+ 	uint8_t en = 0, lo = 0, hi = 0;
+ 
++	daisy_cpu_standby(!on);
+ 	if (!daisy_wled_wopt) {
+ 		return;
+ 	}
+@@ -1759,6 +1884,10 @@
+ 		daisy_wled_lvl = (unsigned)daisy_wled_lvlarg;
+ 	}
+ 	(void)PE_parse_boot_argn("daisywledtest", &daisy_wled_test, sizeof(daisy_wled_test));
++	(void)PE_parse_boot_argn("daisystandby", &daisy_standby, sizeof(daisy_standby));
++	if (PE_parse_boot_argn("daisypoweroff", &daisy_poweroff, sizeof(daisy_poweroff)) && daisy_poweroff) {
++		PE_halt_restart = daisy_halt_restart;
++	}
+ 	if (daisy_wled) {
+ 		thread_t wled_thread;
+ 

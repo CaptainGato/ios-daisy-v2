@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -140,6 +140,7 @@
+ static int daisy_wled_wopt;
+ static int daisy_wled_lvlarg;
+ static unsigned daisy_wled_lvl = 0x0100u;
++static int daisy_wled_test;
+ static uint32_t qup_last_bus_error, qup_last_error;
+ 
+ static uint32_t
+@@ -1619,6 +1620,47 @@
+ }
+ 
+ /*
++ * daisywledtest=1 (with daisywled=1 daisywledw=1): visual test of the ways to switch the backlight off, 4 steps of
++ * ~5 s each, with ~5 s of the normal level in between: 0 = boost module off (0xd846), 1 = level 0 on the three
++ * strings, 2 = per-string modulators off (0xd950/0xd960/0xd970 bit 7), 3 = all of them together.
++ */
++static int
++daisy_wled_restore(void)
++{
++	int e = 0;
++
++	e += daisy_wled_write(0x3d9, 0x50, 0x81) ? 1 : 0;
++	e += daisy_wled_write(0x3d9, 0x60, 0x81) ? 1 : 0;
++	e += daisy_wled_write(0x3d9, 0x70, 0x81) ? 1 : 0;
++	e += daisy_wled_set_level(daisy_wled_lvl);
++	e += daisy_wled_write(0x3d8, 0x46, 0x80) ? 1 : 0;
++	return e;
++}
++
++static void
++daisy_wled_test_step(unsigned step)
++{
++	int e = 0;
++
++	if (step == 0 || step == 3) {
++		e += daisy_wled_write(0x3d8, 0x46, 0x00) ? 1 : 0;
++	}
++	if (step == 1 || step == 3) {
++		e += daisy_wled_set_level(0);
++	}
++	if (step == 2 || step == 3) {
++		e += daisy_wled_write(0x3d9, 0x50, 0x01) ? 1 : 0;
++		e += daisy_wled_write(0x3d9, 0x60, 0x01) ? 1 : 0;
++		e += daisy_wled_write(0x3d9, 0x70, 0x01) ? 1 : 0;
++	}
++	printf("DAISY WLED TEST %u off: werr %d\n", step, e);
++	in_sleep(&touch_chan, 5000);
++	e = daisy_wled_restore();
++	printf("DAISY WLED TEST %u restored: werr %d\n", step, e);
++	in_sleep(&touch_chan, 5000);
++}
++
++/*
+  * daisywled=1: read-only dump of the PMI8950 WLED (SID 3: control page 0xd8, sink page 0xd9) through the
+  * observer channels, with the arbiter owner of each page. Nothing is written. It runs from its own thread
+  * 8 s after start and repeats twice, 25 s apart, so the console can be photographed.
+@@ -1673,6 +1715,11 @@
+ 	(void)arg;
+ 	(void)result;
+ 	in_sleep(&touch_chan, 8000);
++	if (daisy_wled_wopt && daisy_wled_test) {
++		for (unsigned s = 0; s < 4; s++) {
++			daisy_wled_test_step(s);
++		}
++	}
+ 	if (daisy_wled_wopt) {
+ 		vince_wled_panel(1);    /* fixed level at start; display power requests keep it in sync */
+ 	}
+@@ -1710,6 +1757,7 @@
+ 	    daisy_wled_lvlarg >= 16 && daisy_wled_lvlarg <= 4095) {
+ 		daisy_wled_lvl = (unsigned)daisy_wled_lvlarg;
+ 	}
++	(void)PE_parse_boot_argn("daisywledtest", &daisy_wled_test, sizeof(daisy_wled_test));
+ 	if (daisy_wled) {
+ 		thread_t wled_thread;
+ 
