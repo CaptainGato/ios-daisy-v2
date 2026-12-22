@@ -792,13 +792,14 @@ index 38e98d8..69167cc 100644
 +		}
 +	}
 +
-+	thread_t th = THREAD_NULL;
-+	if (di_tlmm && kernel_thread_start(daisy_keys_thread, NULL, &th) == KERN_SUCCESS) {
-+		thread_deallocate(th);
++	thread_t th_keys = THREAD_NULL;
++	thread_t th_touch = THREAD_NULL;
++	if (di_tlmm && kernel_thread_start(daisy_keys_thread, NULL, &th_keys) == KERN_SUCCESS) {
++		thread_deallocate(th_keys);
 +	}
 +	if (di_tlmm && di_gcc && di_qup &&
-+	    kernel_thread_start(daisy_touch_thread, NULL, &th) == KERN_SUCCESS) {
-+		thread_deallocate(th);
++	    kernel_thread_start(daisy_touch_thread, NULL, &th_touch) == KERN_SUCCESS) {
++		thread_deallocate(th_touch);
 +	}
 +}
 +#undef SPMI_CORE_PA
