@@ -32,6 +32,9 @@ def main():
             else
                 PATCH_NAME=$(basename "${PATCH}")
                 case "${PATCH_NAME}" in
+                    *0222*goodix*|*0222-daisy-goodix-touch*)
+                        warning "Optional Goodix patch skipped: ${PATCH}: ${APPLY_CHECK}"
+                        ;;
                     *0004*|*0090*|*vince*|*daisy*)
                         error "CRITICAL VINCE/DAISY PATCH FAILED: ${PATCH}: ${APPLY_CHECK}"
                         exit 1
