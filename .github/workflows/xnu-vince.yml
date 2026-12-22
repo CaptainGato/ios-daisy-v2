@@ -56,7 +56,9 @@ jobs:
 
       - name: Dependencies
         run: |
+          date -u +'%Y-%m-%dT%H:%M:%SZ brew start'
           brew install jq gum bash cmake ninja
+          date -u +'%Y-%m-%dT%H:%M:%SZ brew end'
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
@@ -72,7 +74,10 @@ jobs:
         working-directory: dxb
         env:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          date -u +'%Y-%m-%dT%H:%M:%SZ build start' | tee -a build.log
+          bash build.sh 2>&1 | tee -a build.log
 
       - name: Verify Daisy diagnostics and upstream GPU service in kernel
         if: env.MACHINE_CONFIG == 'VINCE'
@@ -157,6 +162,7 @@ jobs:
         run: |
           mkdir -p out
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          cp dxb/build.log out/build.log 2>/dev/null || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
