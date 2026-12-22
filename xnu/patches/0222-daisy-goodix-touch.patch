@@ -1,10 +1,11 @@
 diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 --- a/bsd/dev/vince_input.c
 +++ b/bsd/dev/vince_input.c
-@@ -1484,6 +1484,873 @@ vince_input_start(void)
- 	(void)PE_parse_boot_argn("daisytouch_trace", &daisy_trace, sizeof(daisy_trace));
- 	(void)PE_parse_boot_argn("daisytouch_busywait", &daisy_busywait, sizeof(daisy_busywait));
- 	(void)PE_parse_boot_argn("daisytouch_hid", &daisy_hid, sizeof(daisy_hid));
+@@ -1477,13 +1477,880 @@ fts_probe_thread(void *arg, wait_result_t result)
+ out:
+ 	thread_terminate(current_thread());
+ }
+ 
 +/*
 + * xiaomi-daisy (MSM8953 + PM8953) input driver:
 + *   1. Keys: Power & Vol- via PM8953 PON INT_RT_STS (0x810, SPMI v2 observer),
@@ -769,8 +770,8 @@ diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 +	}
 +}
 +
-+void
-+static void daisy_input_start(void)
++static void
++daisy_input_start(void)
 +{
 +	if (di_started) { return; }
 +	di_started = true;
@@ -865,6 +866,12 @@ diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 +#undef SMD_ST_CLOSED
 +#undef SMD_ST_OPENING
 +#undef SMD_ST_OPENED
+ void
+ vince_input_start(void)
+ {
+ 	(void)PE_parse_boot_argn("daisytouch_trace", &daisy_trace, sizeof(daisy_trace));
+ 	(void)PE_parse_boot_argn("daisytouch_busywait", &daisy_busywait, sizeof(daisy_busywait));
+ 	(void)PE_parse_boot_argn("daisytouch_hid", &daisy_hid, sizeof(daisy_hid));
 +	int daisy_goodix = 0;
 +	(void)PE_parse_boot_argn("daisytouch_goodix", &daisy_goodix, sizeof(daisy_goodix));
 +	if (daisy_goodix == 1) {
