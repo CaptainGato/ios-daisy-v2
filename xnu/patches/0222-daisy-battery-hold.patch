@@ -1,0 +1,102 @@
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -214,6 +214,9 @@
+ 	return 100;
+ }
+ 
++/* time to the next poll: 30 s as before, shortened by the PMI8950 branch of poll() */
++static uint32_t sweet_battery_poll_ms = 30000;
++
+ void
+ SweetBattery::poll(void)
+ {
+@@ -226,26 +229,62 @@
+ 	 * current and temperature are not read (they live in the FG SRAM): estimated and flagged as such.
+ 	 */
+ 	uint8_t s0 = 0, s1 = 1, bat = 0, usb = 0, inp = 0, sts = 0, crt = 0;
+-	bool valid = fReal;
++	bool valid = false;
++	/* state kept between polls: a lone bad read must not show up as "100 %, plugged in, full" */
++	static struct {
++		bool ext, chg, full, have;
++		unsigned bad, fast;
++	} last;
+ 
+-	for (int i = 0; valid && i < 4 && s0 != s1; i++) {
+-		valid = !vince_pmic_read(0x240, 0x09, &s0) && !vince_pmic_read(0x240, 0x0a, &s1);
++	/* one bad SPMI read is common (a read can come back as 0): try the whole sequence up to 3 times */
++	for (int t = 0; t < 3 && !valid; t++) {
++		s0 = 0;
++		s1 = 1;
++		valid = fReal;
++		for (int i = 0; valid && i < 4 && s0 != s1; i++) {
++			valid = !vince_pmic_read(0x240, 0x09, &s0) && !vince_pmic_read(0x240, 0x0a, &s1);
++		}
++		valid = valid && s0 == s1 && s0 != 0 &&
++		    !vince_pmic_read(0x212, 0x08, &bat) && (bat & 0x80) &&
++		    !vince_pmic_read(0x213, 0x10, &usb) && !vince_pmic_read(0x213, 0x0d, &inp) &&
++		    !vince_pmic_read(0x210, 0x0e, &sts) && !vince_pmic_read(0x210, 0x10, &crt);
++		if (!valid && fReal) {
++			IODelay(2000);
++		}
+ 	}
+-	valid = valid && s0 == s1 && s0 != 0 &&
+-	    !vince_pmic_read(0x212, 0x08, &bat) && (bat & 0x80) &&
+-	    !vince_pmic_read(0x213, 0x10, &usb) && !vince_pmic_read(0x213, 0x0d, &inp) &&
+-	    !vince_pmic_read(0x210, 0x0e, &sts) && !vince_pmic_read(0x210, 0x10, &crt);
+ 	if (!valid) {
++		/* keep what is published for the next few polls instead of jumping to 100 % */
++		if (last.have && ++last.bad < 6) {
++			sweet_battery_poll_ms = 1000;
++			return;
++		}
+ 		/* an unreadable or empty gauge must not become 0 % (the shutdown paths treat it as critical) */
++		sweet_battery_poll_ms = 5000;
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
++	last.bad = 0;
+ 	unsigned percent = s0 >= 255 ? 100u : ((unsigned)(s0 - 1) * 98u + 126u) / 253u + 1u;
+ 	bool external = (usb & 0x04u) && !(usb & 0x02u) && (inp & 0x38u);
+ 	unsigned type = (sts >> 1) & 3u;
+-	bool full = external && ((crt & 0x80u) || (crt & 0x02u));
++	/* termination reached / inhibit only mean "full" when the gauge agrees */
++	bool full = external && ((crt & 0x80u) || (crt & 0x02u)) && percent >= 95u;
+ 	bool charging = external && !full && !(sts & 0x08u) && type != 0;
+ 	unsigned mv = 3300u + percent * 9u;
++	/* poll fast for a while after any change of the charger state, so that plugging in is noticed quickly */
++	if (!last.have || external != last.ext || charging != last.chg || full != last.full) {
++		last.fast = 8;
++	}
++	last.ext = external;
++	last.chg = charging;
++	last.full = full;
++	last.have = true;
++	if (last.fast) {
++		last.fast--;
++		sweet_battery_poll_ms = 1000;
++	} else {
++		sweet_battery_poll_ms = 5000;
++	}
+ 	publish(full ? 100u : percent, mv, charging ? 500 : 0, external, external, charging, full, true, false);
+ #else
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+@@ -295,7 +334,7 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
+-		sender->setTimeoutMS(30000);
++		sender->setTimeoutMS(sweet_battery_poll_ms);
+ 	}
+ }
+ 
+@@ -322,7 +361,7 @@
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(sweet_battery_poll_ms);
+ 		} else {
+ 			fReal = false;
+ 			poll();
