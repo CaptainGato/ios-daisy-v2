@@ -37,7 +37,7 @@ env:
 jobs:
   build:
     # 0202 built and booted with macos-15/Xcode 16.0 (run 41218400794).
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -61,12 +61,16 @@ jobs:
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
           ls -d /Applications/Xcode*.app
-          XC=/Applications/Xcode_16.app
+          if [ -d /Applications/Xcode_16.app ]; then
+            XC=/Applications/Xcode_16.app
+          else
+            XC=$(xcode-select -p | sed 's#/Contents/Developer$##')
+          fi
           test -d "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
-          xcrun --find iig
+          xcrun --find clang
 
       - name: Build XNU Kernel for Vince
         working-directory: dxb
