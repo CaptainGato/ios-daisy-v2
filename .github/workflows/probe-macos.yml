@@ -2,6 +2,8 @@ name: probe-macos
 
 on:
   workflow_dispatch:
+  push:
+    branches: [probe-macos]
 
 jobs:
   probe:
