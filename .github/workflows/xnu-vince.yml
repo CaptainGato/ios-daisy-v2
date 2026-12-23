@@ -95,6 +95,7 @@ jobs:
               b'daisytouch_trace', b'DAISY REPORT: trace v1', b'DAISY REPORT: progress',
               b'daisytouch_busywait', b'DAISY TOUCH: delay5',
               b'daisytouch_hid', b'DAISY HID: enabled', b'DAISY HID: drop reason',
+              b'daisytouch_goodix', b'DAISY GTS:',
               b'daisylog', b'DAISY EMMCLOG: saving console', b'# DAISY EMMCLOG v1',
               b'/private/var/log/daisy-console.log',
               b'VinceGPU: service started and registered', b'VinceGPUUserClient',

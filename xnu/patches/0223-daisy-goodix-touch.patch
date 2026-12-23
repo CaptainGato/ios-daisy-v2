@@ -1,0 +1,472 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+index 5651ff7..8a4065f 100644
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -40,6 +40,10 @@
+  * daisytouch_hid=1 continuously delivers valid reports to SweetHID, dropping
+  * entire malformed frames and releasing stale contacts after 150 ms. Requires
+  * GPIO, power and busywait options; omit daisytouch_reports. Default off.
++ * daisytouch_goodix=1 selects the Goodix GT917D at 0x5d instead of FT5446
++ * (requires GPIO mode; reports capture is unsupported). It validates and sends
++ * the 228-byte DT config once before continuous HID. Default off preserves
++ * the FT5446 path.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VINCE)
+ #include <sys/param.h>
+@@ -129,11 +133,22 @@ extern int daisy_touch_rpm_layout(void);
+ #define FTS_ADDR        0x38
+ #define FTS_REPORT_LEN  63
+ 
++#define GTS_ADDR         0x5du
++#define GTS_REG_CONFIG   0x8047u
++#define GTS_REG_VERSION  0x8140u
++#define GTS_REG_SENSOR   0x814au
++#define GTS_REG_STATUS   0x814eu
++#define GTS_REG_POINT1   0x8158u
++#define GTS_CONFIG_LEN   228u
++#define GTS_MAX_CONTACTS 10u
++#define GTS_READ_MAX     80u
++
+ static vm_offset_t spmi_core, spmi_cnfg, spmi_obs, tlmm, gcc, qup;
+ static uint32_t qup_in_fifo, qup_out_fifo, qup_clk_ctl = CLK_CTL_400K;
+ static int rmi_page = -1;
+ static bool input_started;
+ static int keys_chan, touch_chan;
++static int daisy_goodix;
+ static int daisy_touch, daisy_probe;
+ static int daisy_diag, daisy_gpio, daisy_power;
+ static int daisy_rpm_diag, daisy_reports, daisy_trace, daisy_busywait;
+@@ -1179,30 +1194,36 @@ fts_hid_expire(struct fts_hid_state *s, uint64_t ms)
+ 	}
+ }
+ 
+-static int
+-fts_hid_accept(struct fts_hid_state *s, const uint8_t *data, unsigned len, uint64_t ms)
++static void
++fts_hid_commit(struct fts_hid_state *s, const struct fts_hid_frame *next, uint64_t ms)
+ {
+-	struct fts_hid_frame next;
+-	int r = fts_hid_decode(data, len, &next);
+-	fts_hid_expire(s, ms);
+-	if (r) { return r; }
+ 	/* Slot IDs, not record positions. Release missing/UP slots before downs. */
+ 	for (unsigned slot = 0; slot < FTS_HID_SLOTS; slot++) {
+-		if ((s->frame.active & ~next.active) & (1u << slot)) {
++		if ((s->frame.active & ~next->active) & (1u << slot)) {
+ 			sweet_hid_touch((int)slot, 0, s->frame.x[slot], s->frame.y[slot]);
+ 		}
+ 	}
+ 	for (unsigned slot = 0; slot < FTS_HID_SLOTS; slot++) {
+-		if (next.active & (1u << slot)) {
++		if (next->active & (1u << slot)) {
+ 			/* Retry held contacts too: SweetHID may register after this thread.
+ 			 * Its existing handler suppresses unchanged events once attached.
+ 			 * Keep raw panel coordinates; SweetHID owns the display transform.
+ 			 */
+-			sweet_hid_touch((int)slot, 1, next.x[slot], next.y[slot]);
++			sweet_hid_touch((int)slot, 1, next->x[slot], next->y[slot]);
+ 		}
+ 	}
+-	s->frame = next;
++	s->frame = *next;
+ 	s->last_valid = ms;
++}
++
++static int
++fts_hid_accept(struct fts_hid_state *s, const uint8_t *data, unsigned len, uint64_t ms)
++{
++	struct fts_hid_frame next;
++	int r = fts_hid_decode(data, len, &next);
++	fts_hid_expire(s, ms);
++	if (r) { return r; }
++	fts_hid_commit(s, &next, ms);
+ 	return 0;
+ }
+ 
+@@ -1258,10 +1279,349 @@ fts_gpio_hid(void)
+ 	}
+ }
+ 
++/* ---- Goodix GT917D over the same GPIO bit-bang bus ---- */
++
++static const uint8_t gts_config[GTS_CONFIG_LEN] = {
++	0x52, 0x38, 0x04, 0xe8, 0x08, 0x0a, 0x7c, 0x10, 0x21, 0x2a, 0x32, 0x0d,
++	0x5a, 0x46, 0x1e, 0x55, 0x00, 0x00, 0x60, 0x22, 0x22, 0x22, 0x04, 0x30,
++	0x00, 0x00, 0x2e, 0x87, 0x27, 0xee, 0x46, 0x48, 0xf1, 0x08, 0xf1, 0x08,
++	0x00, 0xc2, 0x33, 0x91, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x83, 0x50, 0x0c,
++	0x0f, 0x5a, 0x02, 0x2d, 0x50, 0x84, 0xe0, 0xa5, 0x19, 0x28, 0x23, 0x04,
++	0xa2, 0x2f, 0x00, 0x91, 0x35, 0x00, 0x88, 0x3c, 0x00, 0x80, 0x42, 0x00,
++	0x78, 0x4a, 0x00, 0x77, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
++	0x00, 0x04, 0x60, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x46, 0x00,
++	0x00, 0x00, 0x00, 0x32, 0x16, 0x17, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
++	0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x18, 0x19, 0x1a, 0x1b, 0x00, 0x01,
++	0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xff, 0xff, 0x08, 0x06,
++	0x05, 0x04, 0x0a, 0x0c, 0x0e, 0x1e, 0x1f, 0x20, 0x22, 0x24, 0x29, 0x2a,
++	0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x2d, 0x28, 0x37, 0x0a, 0x1e, 0x32, 0x00, 0x0a, 0x00, 0x44, 0x66, 0x32,
++	0x0a, 0x4a, 0x84, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x5a,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x0c, 0x28, 0x00, 0x55, 0x00, 0x40,
++	0x88, 0x20, 0x8c, 0x47, 0x33, 0x36, 0x0a, 0x6f, 0x66, 0x1c, 0x00, 0x14,
++	0x14, 0x0c, 0x02, 0x44, 0x44, 0x58, 0x9a, 0x4c, 0x83, 0x85, 0xdf, 0x01,
++};
++
++/* 16-bit big-endian register address; read uses combined write + repeated START. */
++static int
++gts_gpio_read(uint16_t reg, uint8_t *value, unsigned count,
++    unsigned *stage, unsigned *received)
++{
++	uint8_t v[GTS_READ_MAX];
++	if (!stage) { return -1; }
++	*stage = 0;
++	if (received) { *received = 0; }
++	if (!value || !received || !count || count > sizeof(v)) { return -1; }
++	*stage = 1;
++	int r = fts_gpio_start();
++	if (!r) { *stage = 2; r = fts_gpio_put((uint8_t)(GTS_ADDR << 1)); }
++	if (!r) { *stage = 3; r = fts_gpio_put((uint8_t)(reg >> 8)); }
++	if (!r) { *stage = 4; r = fts_gpio_put((uint8_t)reg); }
++	if (!r) { *stage = 5; r = fts_gpio_start(); }
++	if (!r) { *stage = 6; r = fts_gpio_put((uint8_t)((GTS_ADDR << 1) | 1u)); }
++	for (unsigned i = 0; i < count && !r; i++) {
++		*stage = 7;
++		r = fts_gpio_get(&v[i], i + 1 < count);
++		if (!r) { *received = i + 1; }
++	}
++	int stop = fts_gpio_stop();
++	if (!r) { *stage = 8; r = stop; }
++	fts_gpio_line(GPIO_SDA, true);
++	fts_gpio_line(GPIO_SCL, true);
++	if (!r) {
++		memcpy(value, v, count);
++	} else {
++		(void)fts_gpio_recover();
++	}
++	return r;
++}
++
++static int
++gts_gpio_write(uint16_t reg, const uint8_t *value, unsigned count, unsigned *stage)
++{
++	if (!stage) { return -1; }
++	*stage = 0;
++	if (!value || !count) { return -1; }
++	*stage = 1;
++	int r = fts_gpio_start();
++	if (!r) { *stage = 2; r = fts_gpio_put((uint8_t)(GTS_ADDR << 1)); }
++	if (!r) { *stage = 3; r = fts_gpio_put((uint8_t)(reg >> 8)); }
++	if (!r) { *stage = 4; r = fts_gpio_put((uint8_t)reg); }
++	for (unsigned i = 0; i < count && !r; i++) {
++		*stage = 5;
++		r = fts_gpio_put(value[i]);
++	}
++	int stop = fts_gpio_stop();
++	if (!r) { *stage = 6; r = stop; }
++	fts_gpio_line(GPIO_SDA, true);
++	fts_gpio_line(GPIO_SCL, true);
++	if (r) {
++		(void)fts_gpio_recover();
++	}
++	return r;
++}
++
++static void
++gts_gpio_reset(void)
++{
++	/* INT low during reset release selects I2C address 0x5d. */
++	tlmm_cfg(GPIO_RST, 0, 0, 3, true, false);
++	in_sleep(&touch_chan, 20);
++	tlmm_cfg(GPIO_ATTN, 0, 0, 3, true, false);
++	in_sleep(&touch_chan, 2);
++	tlmm_cfg(GPIO_RST, 0, 0, 3, true, true);
++	in_sleep(&touch_chan, 6);
++	tlmm_cfg(GPIO_ATTN, 0, 0, 3, true, false);
++	in_sleep(&touch_chan, 50);
++	tlmm_cfg(GPIO_ATTN, 0, 3, 0, false, false);
++}
++
++static uint8_t
++gts_cfg_checksum(const uint8_t *cfg, unsigned len)
++{
++	unsigned sum = 0;
++	for (unsigned i = 0; i + 2 < len; i++) {
++		sum += cfg[i];
++	}
++	return (uint8_t)(0u - sum);
++}
++
++static int
++gts_cfg_validate(const uint8_t *cfg, unsigned len)
++{
++	if (!cfg || len != GTS_CONFIG_LEN) { return -20; }
++	if (cfg[len - 2] != gts_cfg_checksum(cfg, len)) { return -21; }
++	if (cfg[len - 1] != 1) { return -22; }
++	return 0;
++}
++
++static bool
++gts_gpio_identity(void)
++{
++	uint8_t id[8] = {0}, sensor = 0xff, cfgver = 0xff;
++	unsigned stage = 0, got = 0;
++	int ri = gts_gpio_read(GTS_REG_VERSION, id, sizeof(id), &stage, &got);
++	int rs = -1, rv = -1;
++	if (!ri) {
++		rs = gts_gpio_read(GTS_REG_SENSOR, &sensor, 1, &stage, &got);
++		rv = gts_gpio_read(GTS_REG_CONFIG, &cfgver, 1, &stage, &got);
++	}
++	bool ok = !ri && !rs && id[0] == '9' && id[1] == '1' &&
++	    id[2] == '7' && id[3] == 'D' && sensor == 0;
++	printf("DAISY GTS: probe id r%d %02x%02x%02x%02x fw%02x%02x sensor r%d:%02x cfgver r%d:%02x ok%u\n",
++	    ri, id[0], id[1], id[2], id[3], id[4], id[5], rs, sensor, rv, cfgver, ok);
++	return ok;
++}
++
++static int
++gts_gpio_send_config(unsigned *tries)
++{
++	if (tries) { *tries = 0; }
++	int v = gts_cfg_validate(gts_config, sizeof(gts_config));
++	if (v) {
++		printf("DAISY GTS: config invalid %d\n", v);
++		return v;
++	}
++	unsigned stage = 0;
++	int r = -1;
++	for (unsigned attempt = 1; attempt <= 3; attempt++) {
++		if (tries) { *tries = attempt; }
++		r = gts_gpio_write(GTS_REG_CONFIG, gts_config, sizeof(gts_config), &stage);
++		if (!r) { break; }
++		if (attempt < 3) { in_sleep(&touch_chan, 10); }
++	}
++	printf("DAISY GTS: config len%u checksum%02x fresh%u r%d tries%u stage%u\n",
++	    (unsigned)sizeof(gts_config), gts_config[GTS_CONFIG_LEN - 2],
++	    gts_config[GTS_CONFIG_LEN - 1], r, tries ? *tries : 0, stage);
++	return r;
++}
++
++/* Codes: status=1, count=2, id=3, duplicate=4, bounds=5. */
++static int
++gts_hid_decode(uint8_t status, const uint8_t *contacts, unsigned count,
++    struct fts_hid_frame *out)
++{
++	struct fts_hid_frame next = {0};
++	unsigned seen = 0;
++	if (!out || !contacts) { return 1; }
++	if (!(status & 0x80u) || (status & 0x70u)) { return 1; }
++	unsigned n = status & 15u;
++	if (n != count || n > GTS_MAX_CONTACTS) { return 2; }
++	for (unsigned i = 0; i < n; i++) {
++		const uint8_t *p = contacts + 8 * i;
++		unsigned id = p[0];
++		if ((id & 0xf0u) || (id & 0x0fu) >= GTS_MAX_CONTACTS) { return 3; }
++		unsigned slot = id & 0x0fu;
++		if (seen & (1u << slot)) { return 4; }
++		seen |= 1u << slot;
++		unsigned x = (unsigned)p[1] | ((unsigned)p[2] << 8);
++		unsigned y = (unsigned)p[3] | ((unsigned)p[4] << 8);
++		if (x > 1080u || y > 2280u) { return 5; }
++		next.active |= 1u << slot;
++		next.x[slot] = (uint16_t)x;
++		next.y[slot] = (uint16_t)y;
++	}
++	*out = next;
++	return 0;
++}
++
++/* First 10 bytes at 0x814e hold status, contact 0 and contact 1's ID byte.
++ * Further contacts (and the trailing key) start at 0x8158.
++ */
++static int
++gts_gpio_report(uint8_t *status, uint8_t *contacts, unsigned *count, unsigned *stage)
++{
++	uint8_t first[10], second[8 * (GTS_MAX_CONTACTS - 1)];
++	unsigned got = 0;
++	if (!status || !contacts || !count || !stage) { return -1; }
++	*status = 0;
++	*count = 0;
++	memset(contacts, 0, 8 * GTS_MAX_CONTACTS);
++	int r = gts_gpio_read(GTS_REG_STATUS, first, sizeof(first), stage, &got);
++	if (r || got != sizeof(first)) { return r ? r : -7; }
++	*status = first[0];
++	unsigned n = *count = first[0] & 15u;
++	if (!n || n > GTS_MAX_CONTACTS) { return 0; }
++	memcpy(contacts, first + 1, 8);
++	if (n > 1) {
++		unsigned need = 8 * (n - 1);
++		r = gts_gpio_read(GTS_REG_POINT1, second, need, stage, &got);
++		if (r || got != need) { return r ? r : -7; }
++		contacts[8] = first[9];
++		memcpy(contacts + 9, second, 7);
++		for (unsigned i = 2; i < n; i++) {
++			memcpy(contacts + 8 * i, second + 7 + 8 * (i - 2), 8);
++		}
++	}
++	return 0;
++}
++
++static void
++gts_gpio_hid(void)
++{
++	struct fts_hid_state state = {0};
++	uint64_t start = mach_absolute_time(), next_log = 10000;
++	uint64_t reads = 0, valid = 0, dropped = 0, errors = 0;
++	unsigned logged = 0, check = 30000;
++	printf("DAISY HID: enabled GTS slots10 poll20ms stale150ms; malformed frames dropped\n");
++	for (;;) {
++		uint8_t status = 0, contacts[8 * GTS_MAX_CONTACTS];
++		unsigned count = 0, stage = 0;
++		struct fts_hid_frame next;
++		bool ready;
++		int decode = -1;
++		fts_hid_expire(&state, fts_capture_elapsed(start));
++		int r = gts_gpio_report(&status, contacts, &count, &stage);
++		uint64_t ms = fts_capture_elapsed(start);
++		reads++;
++		ready = (status & 0x80u) != 0;
++		if (r) {
++			errors++;
++			if (errors == 1) {
++				printf("DAISY HID: I2C error r%d stage%u got0\n", r, stage);
++			}
++			fts_hid_expire(&state, ms);
++		}
++		if (ready) {
++			uint8_t zero = 0;
++			unsigned clear_stage = 0;
++			int clear = gts_gpio_write(GTS_REG_STATUS, &zero, 1, &clear_stage);
++			if (clear) {
++				errors++;
++				if (!(logged & 0x100u)) {
++					printf("DAISY HID: I2C clear error r%d stage%u\n", clear, clear_stage);
++					logged |= 0x100u;
++				}
++			} else if (!r) {
++				decode = gts_hid_decode(status, contacts, count, &next);
++				if (decode) {
++					dropped++;
++					if (!(logged & (1u << decode)) && decode < 8) {
++						printf("DAISY HID: drop reason%d seq%llu count%u\n",
++						    decode, (unsigned long long)reads, count);
++						logged |= 1u << decode;
++					}
++				} else {
++					fts_hid_commit(&state, &next, ms);
++					valid++;
++				}
++			}
++		}
++		if (ms >= next_log) {
++			printf("DAISY HID: ms%llu reads%llu valid%llu dropped%llu errors%llu active%x stale%llu\n",
++			    (unsigned long long)ms, (unsigned long long)reads,
++			    (unsigned long long)valid, (unsigned long long)dropped,
++			    (unsigned long long)errors, state.frame.active,
++			    (unsigned long long)state.stale);
++			next_log = ms + 10000;
++		}
++		if (daisy_probe && ms >= check && check <= 60000) {
++			fts_rail_summary();
++			if (!gts_gpio_identity()) {
++				fts_hid_release(&state);
++				printf("DAISY HID: stopped after identity loss; contacts released\n");
++				return;
++			}
++			check += 30000;
++		}
++		in_sleep(&touch_chan, 20);
++	}
++}
++
++static bool
++gts_gate(void)
++{
++	if (daisy_goodix != 1) {
++		printf("DAISY GTS: requires daisytouch_goodix=1; reset held\n");
++		return false;
++	}
++	if (daisy_gpio != 1) {
++		printf("DAISY GTS: requires daisytouch_gpio=1; reset held\n");
++		return false;
++	}
++	if (daisy_reports != 0) {
++		printf("DAISY GTS: daisytouch_reports unsupported; reset held\n");
++		return false;
++	}
++	return true;
++}
++
++static void
++gts_gpio_probe(void)
++{
++	printf("DAISY GTS: probe addr5d reset20/2/6/50 config228; QUP bypass\n");
++	gts_gpio_reset();
++	bool identity = gts_gpio_identity();
++	bool configured = false;
++	if (identity) {
++		unsigned tries = 0;
++		configured = gts_gpio_send_config(&tries) == 0;
++	}
++	if (daisy_hid == 1) {
++		if (identity && configured) {
++			gts_gpio_hid();
++		} else {
++			printf("DAISY HID: blocked by identity\n");
++		}
++		return;
++	}
++	if (daisy_probe) {
++		for (unsigned i = 0; i < 2; i++) {
++			in_sleep(&touch_chan, 30000);
++			fts_rail_summary();
++			(void)gts_gpio_identity();
++		}
++	}
++}
++
+ static void
+ fts_gpio_probe(void)
+ {
+-	printf("DAISY TOUCH: GPIO probe 0x38; QUP bypass, HID gated by identity/power\n");
++	if (daisy_goodix && !gts_gate()) { return; }
++	if (daisy_goodix != 1) {
++		printf("DAISY TOUCH: GPIO probe 0x38; QUP bypass, HID gated by identity/power\n");
++	}
+ 	fts_rail_init();
+ 	fts_rail_summary(); /* inherited power, before changing pins/reset */
+ 	fts_gpio_line(GPIO_SDA, true);
+@@ -1316,6 +1676,10 @@ fts_gpio_probe(void)
+ 		}
+ 	}
+ 	if (daisy_busywait == 1) { fts_gpio_delay_check(); }
++	if (daisy_goodix == 1) {
++		gts_gpio_probe();
++		return;
++	}
+ 	in_sleep(&touch_chan, 20);
+ 	tlmm_cfg(GPIO_RST, 0, 0, 3, true, true);
+ 	in_sleep(&touch_chan, 200);
+@@ -1346,6 +1710,7 @@ fts_probe_thread(void *arg, wait_result_t result)
+ 	int r = -1;
+ 	(void)arg;
+ 	(void)result;
++	if (daisy_goodix && !gts_gate()) { goto out; }
+ 	if (daisy_hid == 1 && daisy_gpio != 1) {
+ 		printf("DAISY HID: requires daisytouch_gpio=1\n");
+ 		goto out;
+@@ -1903,6 +2268,7 @@ vince_input_start(void)
+ 	(void)PE_parse_boot_argn("daisytouch_trace", &daisy_trace, sizeof(daisy_trace));
+ 	(void)PE_parse_boot_argn("daisytouch_busywait", &daisy_busywait, sizeof(daisy_busywait));
+ 	(void)PE_parse_boot_argn("daisytouch_hid", &daisy_hid, sizeof(daisy_hid));
++	(void)PE_parse_boot_argn("daisytouch_goodix", &daisy_goodix, sizeof(daisy_goodix));
+ 	tlmm = ml_io_map(TLMM_PA, TLMM_SIZE);
+ 	if (!tlmm) {
+ 		printf("VINCE INPUT: TLMM mapping failed\n");
+@@ -1925,7 +2291,7 @@ vince_input_start(void)
+ 		}
+ 	}
+ 	if (touch || daisy_touch) {
+-		bool gpio_only = daisy_touch && daisy_gpio;
++		bool gpio_only = daisy_touch && (daisy_gpio || daisy_goodix);
+ 		if (!gpio_only) {
+ 			gcc = ml_io_map(GCC_QUP3_PA, 0x1000);
+ 			qup = ml_io_map(QUP3_PA, 0x1000);

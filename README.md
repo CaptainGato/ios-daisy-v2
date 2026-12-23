@@ -26,7 +26,8 @@ _Última actualización: 2026-12-16_
 | Shim con `fastboot boot`, MMU de 4 KiB, GIC, temporizador | OK |
 | Lectura de la eMMC (GPT, `userdata` de 107069407 sectores) | OK |
 | Raíz de iOS 16.7.16 (20H392) de 50 GB en `userdata` (HFS+, construida con las herramientas de ios-sweet) | OK: arranca hasta la pantalla de inicio |
-| Táctil: alimentación L10/L6 por RPM e identidad del controlador (id 0x5422) | OK |
+| Táctil: alimentación L10/L6 por RPM e identidad del controlador (id 0x5422) | OK (línea base FT5446) |
+| Táctil: variante Goodix GT917D (`0x5d`, parche 0223) | Implementada y probada en host; pendiente de prueba en el móvil |
 | Táctil: desbloqueo, Ajustes, cambio de idioma y región | OK, lento e irregular |
 | 1 núcleo (`cpus=1`) | Es lento de cojones, puedes irte a echar un café volver y aún seguirá cargando, este modo es para poder hacer un log de arranque de todo el SO con daisylog=1 al construir la imagen, si no quieres log, usa el de abajo. |
 | 8 núcleos (`cpus=8`) | Arranca, es estable pero tarda como 5 mins en arrancar; sin medir con exactitud |
@@ -61,6 +62,39 @@ Argumentos de arranque: `daisywled=1` (volcado de solo lectura), `daisywledw=1` 
 Con `daisywledw=1`, cuando iOS apaga la pantalla el parche 0219 desactiva el módulo del WLED (`D846` a `0x00`),
 porque en un LCD el negro no apaga la luz de atrás; al encenderla vuelve a fijar el nivel y activa el módulo.
 
+## Táctil: variantes FT5446 y Goodix GT917D
+
+La línea base del tacto (parches 0184–0194) sigue siendo la del **FT5446** en `0x38`, con
+`daisytouch=1 daisytouch_gpio=1 daisytouch_power=1 daisytouch_busywait=1 daisytouch_hid=1`.
+Su comportamiento no cambia si no se pide la nueva variante.
+
+El **Goodix GT917D** (dirección `0x5d`, presente en la unidad de pruebas) se activa de forma
+explícita con `daisytouch_goodix=1` (parche 0223). Requiere `daisytouch=1` y
+`daisytouch_gpio=1`, usa el mismo bus GPIO bit-bang y la misma entrega HID filtrada, y
+rechaza `daisytouch_reports!=0` (la captura de informes de 63 bytes no aplica a Goodix).
+Solo se acepta el valor `1`; otros valores se rechazan antes de tocar el bus.
+
+Antes de entregar HID, el parche reinicia el controlador, comprueba la identidad
+(`0x917D`, sensor 0) y envía una vez la configuración DT embebida de 228 bytes a `0x8047`
+(con comprobación de checksum/fresh y hasta tres reintentos); la lectura de versión de
+configuración solo se registra en el log. El pin INT se usa como salida y entrada durante
+el reset, y el direccionamiento de registros es de 16 bits big-endian con START repetido
+para las lecturas.
+
+Argumentos para Goodix (añadir a la línea base):
+
+`daisytouch=1 daisytouch_gpio=1 daisytouch_power=1 daisytouch_busywait=1 daisytouch_hid=1 daisytouch_goodix=1`
+
+Con `daisytouch_probe=1` se repiten las comprobaciones de alimentación e identidad a los
+30 y 60 s. Los marcadores de consola son `DAISY GTS:` (reset, identidad, configuración y
+puertas de opciones), `DAISY HID: enabled GTS ...` / `DAISY HID: ms...` y los eventos
+`SWEET HID: touch` cuando SweetHID está enganchado. Si la identidad o la configuración
+fallan, aparece `DAISY HID: blocked by identity` y no se emite HID.
+
+Las pruebas de host (`tools/tests/test_daisy_touch_probe.py`) aplican también el parche
+0223 y comprueban el transporte, el reset, la configuración de 228 bytes, la decodificación
+y el bucle HID Goodix contra el modelo de cable.
+
 ## Standby y apagado (en pruebas, parche 0221)
 
 Ambas funciones son opcionales y no hacen nada sin su argumento de arranque:
@@ -84,7 +118,8 @@ daisytouch=1 daisytouch_gpio=1 daisytouch_power=1 daisytouch_hid=1 daisytouch_bu
 -disable_kprintf daisylog=1 daisywled=1 daisywledw=1
 ```
 
-(Todo en una línea.) Para probar el parche 0221 se le añaden `daisystandby=1 daisypoweroff=1`.
+(Todo en una línea.) Para la variante Goodix se añade `daisytouch_goodix=1` a esa misma línea.
+Para probar el parche 0221 se le añaden `daisystandby=1 daisypoweroff=1`.
 
 El registro se guarda en `/private/var/log/daisy-console.log`, dentro del volumen de iOS. Se puede extraer con
 SleuthKit (`fls` / `icat`) desde una copia de `userdata`, o, sin copiar los 54 GB, ejecutando `ifind` e `icat`
@@ -107,6 +142,7 @@ SleuthKit (`fls` / `icat`) desde una copia de `userdata`, o, sin copiar los 54 G
 | 0220 | Prueba visual de cuatro formas de apagar la luz (`daisywledtest=1`); diagnóstico opcional, ya no hace falta con el 0219 |
 | 0221 | Standby de la CPU (`daisystandby=1`) y apagado real por PMIC (`daisypoweroff=1`) |
 | 0222 | Mejora el sistema de detección del estado de la batería para prevenir errores de lectura (en pruebas) |
+| 0223 | Variante táctil Goodix GT917D en `0x5d` (`daisytouch_goodix=1`), con configuración DT de 228 bytes; opt-in y sin cambiar la línea base FT5446 |
 
 - `shim/`: sources del shim (MMU, GIC, temporizador, consola, lectura de eMMC).
 - `tools/`: borrador del generador del árbol de dispositivo (ADT) para daisy.

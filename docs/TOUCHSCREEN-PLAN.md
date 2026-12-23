@@ -1663,3 +1663,80 @@ frame rate or per-CPU online evidence was supplied; the image exposes eight
 CPU nodes and requests `cpus=8`. The earlier malformed-report findings and
 strict whole-frame filtering remain applicable. No new log was collected
 from this logging-disabled SMP run.
+
+### 0223 Goodix GT917D variant (opt-in; host-tested)
+
+The currently connected handset serial `09c0fcb90805` carries a Goodix
+`GT917D_501c_0` at I2C bus 3 address `0x5d`; TWRP touch works on that unit.
+The FT5446 baseline (serial `6790a29e0305`, address `0x38`) remains untouched
+unless the new optional boot argument `daisytouch_goodix=1` is supplied.
+`vince_input_start()` treats any non-zero `daisytouch_goodix` as GPIO-only so
+the QUP/GCC path is never mapped for Goodix, and the probe rejects values other
+than `1` before touching the bus.
+
+Goodix requirements and gates:
+
+- `daisytouch=1 daisytouch_gpio=1 daisytouch_goodix=1` selects the Goodix
+  identity/config path instead of FT5446; missing `daisytouch_gpio=1`, an
+  invalid `daisytouch_goodix` value, or `daisytouch_reports!=0` stops before
+  any controller register access, leaving reset held.
+- Continuous HID additionally needs the existing
+  `daisytouch_hid=1 daisytouch_power=1 daisytouch_busywait=1` options. The
+  optional `daisytouch_probe=1` repeats rail/identity checks at 30 and 60
+  seconds while HID runs; an identity loss releases contacts and stops HID.
+- The same open-drain GPIO bit-bang I2C transport, filtered HID state,
+  150 ms stale release and `sweet_hid_touch()` delivery are shared with the
+  FT5446 path.
+
+Controller protocol and configuration (captured from the unit/DT):
+
+- Registers use 16-bit big-endian addressing; reads send the write address and
+  16-bit register, then a repeated START plus the read address.
+- Version `0x8140` returns 8 bytes starting `"917D"` with firmware `50 1c`;
+  sensor `0x814a` reads 0.
+- Status `0x814e` is read as the first 10 bytes along with contact 0 and
+  contact 1's ID byte. If `n > 1`, the remaining `8*(n-1)` bytes are read at
+  `0x8158`. Each contact is `[id, xlo, xhi, ylo, yhi, wlo, whi, reserved]`
+  with little-endian x/y; status bit 7 marks ready, low nibble is the count
+  (at most 10).
+- Reset is RST low 20 ms, INT output low 2 ms, RST high 6 ms, INT low 50 ms,
+  then INT input with pull-up. INT low at reset release selects address `0x5d`.
+- The 228-byte `goodix,cfg-group0` DT config is embedded in the kernel. Its
+  checksum byte (226) is `0xdf` and fresh byte (227) is `0x01`. Before HID the
+  kernel validates length/checksum/fresh, then writes the config once to
+  `0x8047` with up to three attempts (10 ms retry sleep). The device readback
+  at `0x8047` starts `0x41` while the DT starts `0x52`; config-version readback
+  is log-only and never gates delivery.
+- Goodix logs use `DAISY GTS:` for probe/identity/config/gate messages, while
+  the continuous loop uses the existing `DAISY HID:` prefix. Every ready
+  status is cleared at `0x814e` after the report is decoded, including
+  malformed frames; a failed clear or malformed/read-error frame publishes
+  nothing and holds the previous state until the stale timeout releases it.
+
+Host coverage lives in `tools/tests/daisy_touch_gts.c` with the Goodix wire
+model in `tools/tests/daisy_touch_gpio.c` and harness updates in
+`tools/tests/daisy_touch_probe.c`. `tools/tests/test_daisy_touch_probe.py`
+applies `xnu/patches/0223-daisy-goodix-touch.patch` and passes. It covers
+transport/framing/NACK/timeout/stuck recovery, reset/config/identity/validation
+and retry behavior, decode/assembly for 0/1/2/10/15 contacts, the continuous
+HID script with malformed/partial/not-ready/stale/long-run cases, failed status
+clear, optional probe identity loss, opt-in/gate failures and FT5446 regression
+behavior. The workflow marker check includes `daisytouch_goodix` and
+`DAISY GTS:`.
+
+Interactive Goodix command line to add to the working image (normal artwork
+ADT, `VINCE_NO_FBCON=1`, no reports/tracing):
+
+```sh
+PAYLOAD_CMDLINE='debug=0xc serial=3 cpus=8 keepsyms=1 io=0x3f -noprogress wdt=-1 wdt_test=no_user_checkin rd=mmcroot0 mmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 ignition_level=1 vincefix=bluetool vincetouch=0 vincekeys=1 daisytouch=1 daisytouch_gpio=1 daisytouch_power=1 daisytouch_busywait=1 daisytouch_hid=1 daisytouch_goodix=1 startup_debug=0 -disable_kprintf daisylog=0'
+fastboot -s 09c0fcb90805 boot <ruta>/daisy-boot.img
+```
+
+Expected Goodix markers: `DAISY GTS: probe addr5d reset20/2/6/50 config228;
+QUP bypass`, `DAISY GTS: probe id r0 39313744 fw501c sensor r0:00 cfgver r0:41 ok1`,
+`DAISY GTS: config len228 checksumdf fresh1 r0 tries1 stage6`,
+`DAISY HID: enabled GTS slots10 poll20ms stale150ms; malformed frames dropped`,
+periodic `DAISY HID: ms...` counters, and `SWEET HID: touch` down/up events.
+Failure modes print `DAISY GTS: requires ...` or
+`DAISY HID: blocked by identity`. Hardware runtime verification on iOS is
+still pending; nothing was committed or flashed.

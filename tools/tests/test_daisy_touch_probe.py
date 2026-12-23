@@ -35,11 +35,12 @@ def main():
             "0192-daisy-report-timing-irq.patch",
             "0193-daisy-gpio-counter-delay.patch",
             "0194-daisy-filtered-touch-hid.patch",
+            "0223-daisy-goodix-touch.patch",
         ):
             subprocess.run([
-                "git", "-C", str(work), "apply", "--include=bsd/dev/vince_input.c",
-                str(ROOT / "xnu/patches" / patch),
-            ], check=True)
+                "git", "-C", str(work), "apply", "--include=bsd/dev/vince_input.c", "-",
+            ], input=(ROOT / "xnu/patches" / patch).read_bytes().replace(b"\r\n", b"\n"),
+               check=True)
         source = re.sub(r"^#include .*\n", "", path.read_text(), flags=re.M)
         for name, body in (
             ("in_rd", "return mock_rd(base, off);"),
@@ -56,7 +57,8 @@ def main():
                      "\n" + (TESTS / "daisy_touch_gpio.c").read_text() +
                      "\n" + (TESTS / "daisy_touch_probe.c").read_text() +
                      "\n" + (TESTS / "daisy_touch_reports.c").read_text() +
-                     "\n" + (TESTS / "daisy_touch_hid.c").read_text())
+                     "\n" + (TESTS / "daisy_touch_hid.c").read_text() +
+                     "\n" + (TESTS / "daisy_touch_gts.c").read_text())
         binary = work / "test"
         subprocess.run([
             os.environ.get("CC", "cc"), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra",

@@ -31,3 +31,4 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *, thread
 static bool PE_parse_boot_argn(const char *, void *, int);
 static void test_gpio_reports(void);
 static void test_gpio_hid(void);
+static void test_gpio_gts(void);

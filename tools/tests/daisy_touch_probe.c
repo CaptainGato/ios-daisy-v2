@@ -4,7 +4,7 @@ static unsigned tag_count, resets, delivered, released, limit, svc_acks;
 static unsigned sleeps[16], nsleeps, starts, qup_accesses, qup_maps;
 static bool running, nack, late_nack, stuck_bus, missing_done, bad_state;
 static int boot_vince, boot_daisy, boot_probe, boot_gpio, boot_power, boot_rpm_diag, boot_reports, boot_trace;
-static int boot_busywait, boot_hid;
+static int boot_busywait, boot_hid, boot_goodix;
 static bool allow_hid;
 static unsigned hid_count;
 static struct { int slot, down, x, y; } hid_events[256];
@@ -35,7 +35,7 @@ fresh(void)
 	running = nack = late_nack = stuck_bus = missing_done = bad_state = false;
 	boot_vince = boot_daisy = boot_probe = boot_gpio = boot_power = boot_rpm_diag = 0;
 	boot_reports = boot_trace = 0;
-	boot_busywait = boot_hid = 0;
+	boot_busywait = boot_hid = boot_goodix = 0;
 	allow_hid = false;
 	hid_count = 0;
 	hid_sleep_hook = NULL;
@@ -50,7 +50,7 @@ fresh(void)
 	started_fn = NULL;
 	input_started = false;
 	daisy_touch = daisy_probe = daisy_diag = daisy_gpio = daisy_power = daisy_rpm_diag = daisy_reports = 0;
-	daisy_trace = daisy_busywait = daisy_hid = 0;
+	daisy_trace = daisy_busywait = daisy_hid = daisy_goodix = 0;
 	qup_last_bus_error = qup_last_error = 0;
 	qup = 1;
 	tlmm = 2;
@@ -269,6 +269,7 @@ static bool PE_parse_boot_argn(const char *key, void *p, int size)
 	else if (!strcmp(key, "daisytouch_trace")) { *out = boot_trace; }
 	else if (!strcmp(key, "daisytouch_busywait")) { *out = boot_busywait; }
 	else if (!strcmp(key, "daisytouch_hid")) { *out = boot_hid; }
+	else if (!strcmp(key, "daisytouch_goodix")) { *out = boot_goodix; }
 	else { return false; }
 	return true;
 }
@@ -474,6 +475,7 @@ int main(void)
 	assert(nsleeps == 2 && sleeps[0] == 30000 && sleeps[1] == 30000);
 	test_gpio_reports();
 	test_gpio_hid();
-	puts("PASS: QUP/GPIO transport, power/identity gates, capture, counter delays, filtered HID/stale releases; diagnostics never emit HID");
+	test_gpio_gts();
+	puts("PASS: QUP/GPIO transport, power/identity gates, capture, counter delays, filtered HID/stale releases, Goodix GT917D; diagnostics never emit HID");
 	return 0;
 }
