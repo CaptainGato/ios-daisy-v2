@@ -1,0 +1,45 @@
+workflows:
+  xnu-vince:
+    name: xnu-vince
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 16.0
+      vars:
+        DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+        DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+        MACOS_VERSION: "13.5"
+        KERNEL_CONFIG: DEVELOPMENT
+        MACHINE_CONFIG: VINCE
+    scripts:
+      - name: Preparar build script y parches
+        script: |
+          set -e
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+          python3 tools/patch_dxb.py dxb/build.sh
+          grep -c 'VALID_ARCHS="arm64"' dxb/build.sh
+      - name: Dependencias
+        script: |
+          set -e
+          brew install jq gum bash cmake ninja
+          sudo mkdir -p /usr/local/bin
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          xcodebuild -version
+          xcrun --find iig
+      - name: Compilar XNU
+        script: |
+          set -e -o pipefail
+          export PATH="$PATH:/usr/local/bin"
+          export MAKEFLAGS=-k
+          cd dxb
+          bash build.sh 2>&1 | tee build.log
+      - name: Comprobar que incluye Goodix
+        script: |
+          grep -a -q 'starting Goodix' dxb/fakeroot/System/Library/Kernels/kernel.development.vince
+    artifacts:
+      - dxb/fakeroot/System/Library/Kernels/kernel.development.vince
+      - dxb/build.log
