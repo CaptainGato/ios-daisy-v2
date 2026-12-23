@@ -11,6 +11,9 @@ workflows:
         MACOS_VERSION: "13.5"
         KERNEL_CONFIG: DEVELOPMENT
         MACHINE_CONFIG: VINCE
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     scripts:
       - name: Preparar build script y parches
         script: |
@@ -23,8 +26,13 @@ workflows:
           grep -c 'VALID_ARCHS="arm64"' dxb/build.sh
       - name: Dependencias
         script: |
-          set -e
-          brew install jq gum bash cmake ninja
+          set -euo pipefail
+          brew list --formula || true
+          for pkg in jq gum ninja; do
+            brew list --formula "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          command -v bash >/dev/null 2>&1 || brew install bash
+          command -v cmake >/dev/null 2>&1 || brew install cmake
           sudo mkdir -p /usr/local/bin
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
