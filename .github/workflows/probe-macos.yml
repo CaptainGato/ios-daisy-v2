@@ -1,4 +1,4 @@
-name: probe-macos
+﻿name: probe-macos
 
 on:
   workflow_dispatch:
@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-13, macos-14, macos-15, macos-15-intel]
+        os: [macos-26, macos-26-intel, macos-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - run: |
           uname -a
