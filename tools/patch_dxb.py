@@ -23,6 +23,15 @@ def main():
             else
                 warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"
             fi
+        done
+        for HOOK in "${PATCH_DIR}"/*.sh; do
+            [ -e "${HOOK}" ] || continue
+            running "Running hook: ${HOOK}"
+            HOOK_TARGET="bsd/dev/vince_input.c"
+            if [ -n "${SRCROOT:-}" ] && [ -f "${SRCROOT}/bsd/dev/vince_input.c" ]; then
+                HOOK_TARGET="${SRCROOT}/bsd/dev/vince_input.c"
+            fi
+            bash "${HOOK}" "${HOOK_TARGET}"
         done"""
 
     new_loop = """        for PATCH in "${PATCH_DIR}"/*.patch; do
