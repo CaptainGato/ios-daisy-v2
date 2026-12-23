@@ -7,14 +7,12 @@ on:
 
 jobs:
   probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-26-intel, macos-latest, macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26-intel
     timeout-minutes: 5
     steps:
       - run: |
+          date -u
           uname -a
           sw_vers
-          ls -d /Applications/Xcode*.app || true
+          ls -d /Applications/Xcode*.app
+          xcode-select -p
