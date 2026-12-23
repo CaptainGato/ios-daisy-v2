@@ -105,8 +105,8 @@ SleuthKit (`fls` / `icat`) desde una copia de `userdata`, o, sin copiar los 54 G
 | 0218 | Traza de diagnóstico de llamadas y escrituras de propiedades IOKit (opcional) |
 | 0219 | Apaga y enciende la retroiluminación con el estado de la pantalla |
 | 0220 | Prueba visual de cuatro formas de apagar la luz (`daisywledtest=1`); diagnóstico opcional, ya no hace falta con el 0219 |
-| 0221 | Standby de la CPU (`daisystandby=1`) y apagado real por PMIC (`daisypoweroff=1`) (en pruebas) |
-| 0222 | Mejora el sistema de detección del estado de la batería para prevenir errores de lectura |
+| 0221 | Standby de la CPU (`daisystandby=1`) y apagado real por PMIC (`daisypoweroff=1`) |
+| 0222 | Mejora el sistema de detección del estado de la batería para prevenir errores de lectura (en pruebas) |
 
 - `shim/`: sources del shim (MMU, GIC, temporizador, consola, lectura de eMMC).
 - `tools/`: borrador del generador del árbol de dispositivo (ADT) para daisy.
