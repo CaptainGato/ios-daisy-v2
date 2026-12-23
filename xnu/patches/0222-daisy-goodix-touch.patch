@@ -1,11 +1,21 @@
-diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
---- a/bsd/dev/vince_input.c
-+++ b/bsd/dev/vince_input.c
-@@ -1477,13 +1477,880 @@ fts_probe_thread(void *arg, wait_result_t result)
- out:
- 	thread_terminate(current_thread());
- }
- 
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 876c278..c92fcd5 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/vince_mmc.c			standard
+ bsd/dev/vince_input.c			standard
++bsd/dev/daisy_input.c			standard
+ bsd/dev/daisy_touch_rpm.c			standard
+ bsd/dev/daisy_log.c			standard
+ bsd/dev/vince_ctl.c			standard
+diff --git a/bsd/dev/daisy_input.c b/bsd/dev/daisy_input.c
+new file mode 100644
+index 0000000..e03fc45
+--- /dev/null
++++ b/bsd/dev/daisy_input.c
+@@ -0,0 +1,806 @@
 +/*
 + * xiaomi-daisy (MSM8953 + PM8953) input driver:
 + *   1. Keys: Power & Vol- via PM8953 PON INT_RT_STS (0x810, SPMI v2 observer),
@@ -16,8 +26,19 @@ diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 + *      GPIO 10/11 SDA/SCL, GPIO 64 RST, GPIO 65 INT, 1080x2280).
 + * Feeds sweet_hid_key() and sweet_hid_touch() in SweetHID.cpp.
 + */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
 +
-+static void daisy_input_start(void);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_key(int key, int down);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void daisy_input_start(void);
 +
 +/* --- Hardware addresses (MSM8953 / xiaomi-daisy) --- */
 +#define SPMI_CORE_PA    0x0200f000u
@@ -770,7 +791,7 @@ diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 +	}
 +}
 +
-+static void
++void
 +daisy_input_start(void)
 +{
 +	if (di_started) { return; }
@@ -801,84 +822,26 @@ diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
 +		thread_deallocate(th);
 +	}
 +}
-+#undef SPMI_CORE_PA
-+#undef SPMI_OBS_PA
-+#undef PON_PPID
-+#undef PON_RT_STS
-+#undef TLMM_PA
-+#undef TLMM_SIZE
-+#undef GPIO_CTL
-+#undef GPIO_IO
-+#undef GPIO_SDA
-+#undef GPIO_SCL
-+#undef GPIO_RST
-+#undef GPIO_INT
-+#undef GPIO_VOLUP
-+#undef GCC_QUP3_PA
-+#undef QUP3_PA
-+#undef QUP_CONFIG
-+#undef QUP_STATE
-+#undef QUP_IO_MODE
-+#undef QUP_SW_RESET
-+#undef QUP_OPERATIONAL
-+#undef QUP_ERROR_FLAGS
-+#undef QUP_MX_OUT_CNT
-+#undef QUP_OUT_FIFO
-+#undef QUP_MX_WR_CNT
-+#undef QUP_MX_IN_CNT
-+#undef QUP_MX_RD_CNT
-+#undef QUP_IN_FIFO
-+#undef QUP_CLK_CTL
-+#undef QUP_I2C_STATUS
-+#undef ST_RESET
-+#undef ST_RUN
-+#undef ST_PAUSE
-+#undef ST_MASK
-+#undef ST_VALID
-+#undef ST_MAST_GEN
-+#undef OP_OUT_NOT_EMPTY
-+#undef OP_IN_NOT_EMPTY
-+#undef OP_OUT_SVC
-+#undef OP_MX_OUT_DONE
-+#undef CFG_NO_INPUT
-+#undef CFG_I2C
-+#undef IO_REPACK
-+#undef I2C_ERR_MASK
-+#undef I2C_NACK
-+#undef QUP_ERR_MASK
-+#undef TAG_START
-+#undef TAG_DATA
-+#undef TAG_STOP
-+#undef TAG_REC
-+#undef CLK_CTL_100K
-+#undef SMEM_PA
-+#undef SMEM_SIZE
-+#undef APCS_PA
-+#undef APCS_IPC
-+#undef APCS_IPC_RPM
-+#undef RPM_MSG_RAM_PA
-+#undef RPM_MSG_RAM_SIZE
-+#undef SMEM_PTABLE_OFF
-+#undef SMEM_PTABLE_ENT
-+#undef SMEM_PART_HDR
-+#undef SMEM_PRIV_ENT
-+#undef SMEM_PRIV_CANARY
-+#undef SMD_ST_CLOSED
-+#undef SMD_ST_OPENING
-+#undef SMD_ST_OPENED
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+index 5651ff7..99350f1 100644
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -1861,9 +1861,18 @@ daisy_wled_thread(void *arg, wait_result_t result)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++extern void daisy_input_start(void);
++
  void
  vince_input_start(void)
  {
- 	(void)PE_parse_boot_argn("daisytouch_trace", &daisy_trace, sizeof(daisy_trace));
- 	(void)PE_parse_boot_argn("daisytouch_busywait", &daisy_busywait, sizeof(daisy_busywait));
- 	(void)PE_parse_boot_argn("daisytouch_hid", &daisy_hid, sizeof(daisy_hid));
 +	int daisy_goodix = 0;
 +	(void)PE_parse_boot_argn("daisytouch_goodix", &daisy_goodix, sizeof(daisy_goodix));
 +	if (daisy_goodix == 1) {
-+		printf("DAISY TOUCH: starting Goodix GT917D driver (0x5d/0x14)\n");
++		printf("DAISY TOUCH: starting Goodix GT917D driver\n");
 +		daisy_input_start();
 +		return;
 +	}
- 	tlmm = ml_io_map(TLMM_PA, TLMM_SIZE);
- 	if (!tlmm) {
- 		printf("VINCE INPUT: TLMM mapping failed\n");
+ 	press_power_init();
+ 	int keys = 1, touch = 0; /* touch remains opt-in */
+ 	thread_t thread;
