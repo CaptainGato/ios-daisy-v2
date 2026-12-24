@@ -1,0 +1,12 @@
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+index 99350f1..a1b2c3d 100644
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -1869,6 +1869,7 @@ vince_input_start(void)
+ 	int daisy_goodix = 0;
+ 	(void)PE_parse_boot_argn("daisytouch_goodix", &daisy_goodix, sizeof(daisy_goodix));
+ 	if (daisy_goodix == 1) {
++		vince_adreno_init();
+ 		printf("DAISY TOUCH: starting Goodix GT917D driver\n");
+ 		daisy_input_start();
+ 		return;
