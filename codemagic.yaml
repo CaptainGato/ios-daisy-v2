@@ -51,3 +51,118 @@ workflows:
     artifacts:
       - dxb/fakeroot/System/Library/Kernels/kernel.development.vince
       - dxb/build.log
+
+  gpu-userland:
+    name: gpu-userland
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 16.0
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    scripts:
+      - name: Toolchain
+        script: |
+          set -euo pipefail
+          for pkg in bison meson ninja; do
+            brew list --formula "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos clang --version
+          meson --version
+          ninja --version
+      - name: Build Mesa (freedreno + softpipe)
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          cd userland/mesa
+          PREFIX=/daisy ./mk-mesa-mac.sh
+      - name: Build eagl + GPU helpers
+        script: |
+          set -euo pipefail
+          cd userland/gpu
+          CC="$(xcrun --sdk iphoneos -f clang)"
+          make eagl_gen.h MESA_OUT=../mesa/build-mesa/out
+          make out/libdaisy-gl.dylib MESA_OUT=../mesa/build-mesa/out CC="$CC"
+          make out/bbd_wrap out/libdaisy-inject.dylib CC="$CC"
+          make out/libtopaz-inject.dylib CC="$CC"
+      - name: Build the a5xx Metal stack
+        script: |
+          set -euo pipefail
+          ROOT="${CM_BUILD_DIR:-$(pwd)}"
+          # Pinned a5xx-port revision: device-aware CA pipelines and A5xx 2D refusals.
+          rm -rf /tmp/hakios-metal
+          git init -q /tmp/hakios-metal
+          git -C /tmp/hakios-metal fetch --depth 1 https://github.com/proxer05/hakios-metal c2c6b31463ffe8699b980de114e1ccf4afec3fa5
+          git -C /tmp/hakios-metal checkout -q FETCH_HEAD
+          cd /tmp/hakios-metal
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_MESA_ROOT="$ROOT/userland/mesa/build-mesa" \
+            make out/ios/libhakios-metal.a MESA=1 \
+            IOS_CXX="xcrun clang++ -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0" \
+            IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror -Wno-invalid-constexpr" \
+            IOS_AR="ar rcs"
+          cd "$ROOT/userland/gpu"
+          METAL_LIBS="$(make -s -C /tmp/hakios-metal print-ios-libs MESA=1 IOS_MESA_ROOT="$ROOT/userland/mesa/build-mesa")"
+          make out/libmetal-smoke.dylib CC="$(xcrun --sdk iphoneos -f clang)" HAKIOS_METAL_OUT=/tmp/hakios-metal/out/ios HAKIOS_METAL_LIBS="$METAL_LIBS"
+          nm -gU out/libmetal-smoke.dylib | grep ' _daisy_metal_smoke$'
+          nm out/libmetal-smoke.dylib | grep ' _air_to_nir$'
+          nm out/libmetal-smoke.dylib | grep ' _ir3_compile_shader_nir$'
+      - name: Build the CoreAnimation Metal plug-in and stage shader tools
+        script: |
+          set -euo pipefail
+          ROOT="${CM_BUILD_DIR:-$(pwd)}"
+          cd "$ROOT"
+          CA_REF=96ffbc532e970f3540885755d457e401e04d4707
+          rm -rf /tmp/hakios-metalca
+          git init -q /tmp/hakios-metalca
+          git -C /tmp/hakios-metalca fetch --depth 1 https://github.com/oosexgang/hakios-xnu-kernel "$CA_REF"
+          git -C /tmp/hakios-metalca checkout -q FETCH_HEAD
+          patch --fuzz=0 -d /tmp/hakios-metalca -p1 < userland/gpu/metalca-a5xx.patch
+          METAL_LIBS="$(make -s -C /tmp/hakios-metal print-ios-libs MESA=1 IOS_MESA_ROOT="$ROOT/userland/mesa/build-mesa")"
+          make -C userland/gpu out/HakiosMetal CC="$(xcrun --sdk iphoneos -f clang)" \
+            HAKIOS_METAL_CA=/tmp/hakios-metalca HAKIOS_METAL_OUT=/tmp/hakios-metal/out/ios HAKIOS_METAL_LIBS="$METAL_LIBS"
+          nm userland/gpu/out/HakiosMetal | grep ' _hakios_metal_program_new_bitcode_constants_on_device$'
+          nm userland/gpu/out/HakiosMetal | grep ' _air_to_nir$'
+          mkdir -p out/gpu/HakiosMetal.bundle out/gpu/metalca
+          cp userland/gpu/out/HakiosMetal out/gpu/HakiosMetal.bundle/
+          cp /tmp/hakios-metalca/userland/src/HakiosMetal.plist out/gpu/HakiosMetal.bundle/Info.plist
+          codesign -f -s - out/gpu/HakiosMetal.bundle
+          codesign --verify out/gpu/HakiosMetal.bundle
+          cp /tmp/hakios-metalca/tools/merge_metallib.py userland/gpu/metalca_assets.py out/gpu/metalca/
+          python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('ca_metallib', '/tmp/hakios-metalca/tools/ca-metallib.py')
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          Path('out/gpu/metalca/QuartzCore-air64.metallib').write_bytes(module.air64_slice(module.MAC_QC))
+          PY
+          git -C /tmp/hakios-metal rev-parse HEAD > out/gpu/metalca/HAKIOS_METAL_COMMIT
+          printf '%s\n' "$CA_REF" > out/gpu/metalca/HAKIOS_CA_COMMIT
+      - name: Sign and stage
+        script: |
+          set -euo pipefail
+          ROOT="${CM_BUILD_DIR:-$(pwd)}"
+          cd "$ROOT"
+          codesign -f -s - userland/mesa/build-mesa/out/libOSMesa.8.dylib
+          mkdir -p out/gpu
+          cp userland/mesa/build-mesa/out/libOSMesa.8.dylib out/gpu/
+          cp userland/gpu/out/libdaisy-gl.dylib out/gpu/
+          cp userland/gpu/out/libdaisy-inject.dylib out/gpu/
+          cp userland/gpu/out/libtopaz-inject.dylib out/gpu/
+          cp /tmp/hakios-metal/out/ios/libhakios-metal.a out/gpu/
+          cp userland/gpu/out/libmetal-smoke.dylib out/gpu/
+          cp userland/gpu/out/bbd_wrap out/gpu/
+          cp userland/gpu/eagl_gen.h out/gpu/
+          (cd out/gpu && find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
+          file out/gpu/*
+          ls -l out/gpu
+    artifacts:
+      - out/gpu/
+      - userland/gpu/eagl_gen.h
+      - userland/mesa/build-mesa/meson-setup.log
+      - userland/mesa/build-mesa/ninja.log
