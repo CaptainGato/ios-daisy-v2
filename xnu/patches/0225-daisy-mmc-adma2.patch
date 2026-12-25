@@ -1,0 +1,114 @@
+diff --git a/bsd/dev/vince_mmc.c b/bsd/dev/vince_mmc.c
+index 8df3fb7..12296a5 100644
+--- a/bsd/dev/vince_mmc.c
++++ b/bsd/dev/vince_mmc.c
+@@ -37,6 +37,17 @@
+ 
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern uint64_t kvtophys(vm_offset_t addr);
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++
++/* 32-bit ADMA2 reads, opt-in with boot-arg mmcdma=1 (ported from unixnu-daisy-ios16). Writes stay PIO. */
++#define CAP0            0x40            /* capabilities, bit 19: ADMA2 */
++#define ADMA_ERR        0x54
++#define ADMA_ADDR       0x58
++#define ADMA_ADDR_HI    0x5c
++#define CAP_ADMA2       (1u << 19)
++#define HC_ADMA32       (2u << 3)
++#define XM_DMA          (1u << 0)
+ /* bsd/dev/sweet_sample.c: SMP backtraces of the processes in boot-arg sweetsample (sweet starts it from its UFS root) */
+ extern void sweet_sample_start(void);
+ /* bsd/dev/vince_input.c: keys and touch threads for SweetHID */
+@@ -136,9 +147,18 @@ static struct {
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
++	bool use_dma;
++	uint32_t dma_phys, adma_phys;
+ } vm;
+ 
+-static uint32_t vince_mmc_bounce[MAX_SECTORS * SECTOR / 4];
++/* aligned to its size: one descriptor, and no cache line shared with other data */
++static uint32_t vince_mmc_bounce[MAX_SECTORS * SECTOR / 4] __attribute__((aligned(32768)));
++struct vince_adma32_desc {
++	uint16_t attr;
++	uint16_t len;
++	uint32_t addr;
++};
++static struct vince_adma32_desc vince_mmc_adma[8] __attribute__((aligned(64)));
+ 
+ static LCK_GRP_DECLARE(vince_mmc_grp, "vince_mmc");
+ static LCK_MTX_DECLARE(vince_mmc_lock, &vince_mmc_grp);
+@@ -380,6 +400,22 @@ mmc_card_init(void)
+ 	hc_wr(HOSTCTL, PWR_18V_ON | HC_8BIT | HC_HISPEED);
+ 	STEP(12, set_clock(RCG_50M, 0));
+ 	STEP(13, mmc_state() != 4);
++	{
++		unsigned dma_opt = 0;
++		PE_parse_boot_argn("mmcdma", &dma_opt, sizeof(dma_opt));
++		uint64_t p0 = kvtophys((vm_offset_t)vince_mmc_bounce);
++		uint64_t p1 = kvtophys((vm_offset_t)vince_mmc_bounce + sizeof(vince_mmc_bounce) - 1);
++		uint64_t ap = kvtophys((vm_offset_t)vince_mmc_adma);
++		if (dma_opt && (hc_rd(CAP0) & CAP_ADMA2) && p0 && ap && p1 - p0 == sizeof(vince_mmc_bounce) - 1 &&
++		    p1 <= 0xffffffffull && ap <= 0xffffffffull) {
++			vm.dma_phys = (uint32_t)p0;
++			vm.adma_phys = (uint32_t)ap;
++			vm.use_dma = true;
++			hc_wr(HOSTCTL, PWR_18V_ON | HC_8BIT | HC_HISPEED | HC_ADMA32);
++		}
++		printf("DAISY MMC: ADMA2 %s (opt=%u data=0x%llx desc=0x%llx)\n", vm.use_dma ? "enabled" : "off, PIO",
++		    dma_opt, p0, ap);
++	}
+ 	return 0;
+ fail:
+ 	printf("VINCE MMC: init failed at step %d (status 0x%08x)\n", step, vm.err);
+@@ -443,12 +479,48 @@ mmc_write_sectors(uint64_t rel, uint32_t n)
+ 	return error;
+ }
+ 
++/* Any failure turns DMA off for this boot; the caller's resync and retry then run in PIO. */
++static int
++mmc_read_dma(uint64_t lba, uint32_t n)
++{
++	uint32_t bytes = n * SECTOR;
++	vince_mmc_adma[0].attr = 0x0023;                /* valid, end, transfer */
++	vince_mmc_adma[0].len = (uint16_t)bytes;        /* at most 32 KiB */
++	vince_mmc_adma[0].addr = vm.dma_phys;
++	flush_dcache((vm_offset_t)vince_mmc_adma, sizeof(vince_mmc_adma), 0);
++	flush_dcache((vm_offset_t)vince_mmc_bounce, bytes, 0);
++	hc_wr(ADMA_ADDR, vm.adma_phys);
++	hc_wr(ADMA_ADDR_HI, 0);
++	uint32_t xm = XM_DMA | XM_READ | XM_BLKCNT | (n > 1 ? XM_MULTI | XM_ACMD12 : 0);
++	int error = mmc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, F_R1 | C_DATA, xm, n);
++	if (!error && (vm.resp & R1_ERR)) {
++		vm.err = vm.resp;
++		error = EIO;
++	}
++	if (!error) {
++		error = wait_int(INT_XFER, 2000);
++	}
++	if (!error) {
++		flush_dcache((vm_offset_t)vince_mmc_bounce, bytes, 0);
++		return 0;
++	}
++	printf("DAISY MMC: ADMA2 failed (err=%d sts=0x%08x admaerr=0x%08x), falling back to PIO\n",
++	    error, vm.err, hc_rd(ADMA_ERR));
++	vm.use_dma = false;
++	recover();
++	hc_wr(HOSTCTL, PWR_18V_ON | HC_8BIT | HC_HISPEED);
++	return error;
++}
++
+ static int
+ mmc_read_once(uint64_t lba, uint32_t n)
+ {
+ 	if (lba > UINT32_MAX || n == 0 || n > MAX_SECTORS) {
+ 		return EINVAL;
+ 	}
++	if (vm.use_dma) {
++		return mmc_read_dma(lba, n);
++	}
+ 	uint32_t xm = XM_READ | XM_BLKCNT | (n > 1 ? XM_MULTI | XM_ACMD12 : 0);
+ 	int error = mmc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, F_R1 | C_DATA, xm, n);
+ 	if (!error && (vm.resp & R1_ERR)) {

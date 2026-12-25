@@ -49,6 +49,7 @@ workflows:
         script: |
           grep -a -q 'starting Goodix' dxb/fakeroot/System/Library/Kernels/kernel.development.vince
           grep -a -q 'VINCE CLK: after c' dxb/fakeroot/System/Library/Kernels/kernel.development.vince
+          grep -a -q 'DAISY MMC: ADMA2' dxb/fakeroot/System/Library/Kernels/kernel.development.vince
     artifacts:
       - dxb/fakeroot/System/Library/Kernels/kernel.development.vince
       - dxb/build.log
