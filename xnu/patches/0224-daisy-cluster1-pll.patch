@@ -1,0 +1,161 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index ea033f3..cc8f489 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -89,49 +89,12 @@ extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, i
+  * Initialize APCS A53 PLL at 0x0b116000 to 1401.6 MHz (L = 73, ref 19.2 MHz XO).
+  * At default VDD_APC voltage (870 mV), 1401.6 MHz is fully within Qualcomm specs
+  * (Corner 2 ceiling is 860 mV).
+- * Switch both Cluster 0 (0x0b111050) and Cluster 1 (0x0b011050) to APCS A53 PLL (0x501).
++ * Switch Cluster 0 (0x0b111050) and Cluster 1 (0x0b011050) each to its own APCS A53 PLL (0x501).
+  */
+-static void
+-vince_cpu_clock_init(void)
++/* One APCS A53 PLL (19.2 MHz XO reference). MSM8953 has one per cluster. */
++static bool
++vince_apcs_pll_lock(vm_offset_t pll, uint32_t l_val)
+ {
+-	uint32_t target_mhz = 1401;
+-	PE_parse_boot_argn("vincemhz", &target_mhz, sizeof(target_mhz));
+-
+-	vm_offset_t c0 = ml_io_map(0x0b111000, 0x1000), c1 = ml_io_map(0x0b011000, 0x1000);
+-	if (!c0 || !c1) {
+-		IOLog("VINCE CLK: mux mapping failed\n");
+-		return;
+-	}
+-
+-	volatile uint32_t *cmd0 = (volatile uint32_t *)(c0 + 0x50), *cfg0 = (volatile uint32_t *)(c0 + 0x54);
+-	volatile uint32_t *cmd1 = (volatile uint32_t *)(c1 + 0x50), *cfg1 = (volatile uint32_t *)(c1 + 0x54);
+-
+-	if (target_mhz == 800) {
+-		/* Fallback: keep GPLL0 800 MHz, align cluster 1 to cluster 0 */
+-		*cfg1 = *cfg0;
+-		__builtin_arm_dsb(DSB_SY);
+-		*cmd1 = *cmd1 | 1;
+-		__builtin_arm_dsb(DSB_SY);
+-		int i = 0;
+-		while ((*cmd1 & 1) && i++ < 1000) {
+-			IODelay(1);
+-		}
+-		IOLog("VINCE CLK: clusters kept at GPLL0 800 MHz\n");
+-		return;
+-	}
+-
+-	vm_offset_t pll = ml_io_map(0x0b116000, 0x1000);
+-	if (!pll) {
+-		IOLog("VINCE CLK: PLL mapping failed\n");
+-		return;
+-	}
+-
+-	uint32_t l_val = 73; /* default 1401.6 MHz */
+-	if (target_mhz == 1036) {
+-		l_val = 54; /* 1036.8 MHz */
+-	}
+-
+-	/* 1. Configure APCS A53 PLL */
+ 	*(volatile uint32_t *)(pll + 0x20) = 0x200D4828; /* CONFIG_CTL_LO */
+ 	*(volatile uint32_t *)(pll + 0x24) = 0x00000006; /* CONFIG_CTL_HI */
+ 	*(volatile uint32_t *)(pll + 0x30) = 0x1C000000; /* TEST_CTL_LO */
+@@ -139,45 +102,82 @@ vince_cpu_clock_init(void)
+ 	*(volatile uint32_t *)(pll + 0x18) = 0x00000109; /* USER_CTL: post_div 0x100 | early 0x8 | main 0x1 */
+ 	*(volatile uint32_t *)(pll + 0x08) = l_val;      /* L_VAL */
+ 
+-	/* 2. Enable PLL */
+ 	*(volatile uint32_t *)(pll + 0x00) = 0x2;        /* PLL_BYPASSNL */
+ 	__builtin_arm_dsb(DSB_SY);
+ 	IODelay(10);
+ 	*(volatile uint32_t *)(pll + 0x00) = 0x6;        /* PLL_BYPASSNL | PLL_RESET_N */
+ 	__builtin_arm_dsb(DSB_SY);
+ 
+-	/* 3. Wait for lock (bit 31) */
+-	int timeout = 10000;
+-	while ((*(volatile uint32_t *)(pll + 0x00) & (1U << 31)) == 0 && timeout--) {
++	int i = 0;
++	while (!(*(volatile uint32_t *)(pll + 0x00) & (1U << 31)) && i++ < 10000) {
+ 		IODelay(1);
+ 	}
+-	if (timeout <= 0) {
+-		IOLog("VINCE CLK: APCS PLL lock failed: %#x\n", *(volatile uint32_t *)(pll + 0x00));
+-		return;
++	if (!(*(volatile uint32_t *)(pll + 0x00) & (1U << 31))) {
++		return false;
+ 	}
+ 	*(volatile uint32_t *)(pll + 0x00) = 0x7;        /* PLL_OUTCTRL */
+ 	__builtin_arm_dsb(DSB_SY);
++	return true;
++}
+ 
+-	/* 4. Switch Cluster 0 and Cluster 1 muxes to A53 PLL (src_sel = 5, div = 1 -> 0x501) */
+-	*cfg0 = 0x501;
++/* mux is the RCG base: CMD at +0x50, CFG at +0x54. false: the UPDATE bit never cleared. */
++static bool
++vince_mux_set(vm_offset_t mux, uint32_t value)
++{
++	volatile uint32_t *cmd = (volatile uint32_t *)(mux + 0x50), *cfg = (volatile uint32_t *)(mux + 0x54);
++	*cfg = value;
+ 	__builtin_arm_dsb(DSB_SY);
+-	*cmd0 = *cmd0 | 1;
++	*cmd = *cmd | 1;
+ 	__builtin_arm_dsb(DSB_SY);
+-	timeout = 1000;
+-	while ((*cmd0 & 1) && timeout--) {
++	int i = 0;
++	while ((*cmd & 1) && i++ < 1000) {
+ 		IODelay(1);
+ 	}
++	return !(*cmd & 1);
++}
+ 
+-	*cfg1 = 0x501;
+-	__builtin_arm_dsb(DSB_SY);
+-	*cmd1 = *cmd1 | 1;
+-	__builtin_arm_dsb(DSB_SY);
+-	timeout = 1000;
+-	while ((*cmd1 & 1) && timeout--) {
+-		IODelay(1);
++static void
++vince_cpu_clock_init(void)
++{
++	uint32_t target_mhz = 1401;
++	PE_parse_boot_argn("vincemhz", &target_mhz, sizeof(target_mhz));
++
++	vm_offset_t c0 = ml_io_map(0x0b111000, 0x1000), c1 = ml_io_map(0x0b011000, 0x1000);
++	if (!c0 || !c1) {
++		IOLog("VINCE CLK: mux mapping failed\n");
++		return;
++	}
++
++	/* LK's cluster 0 setting (GPLL0, 800 MHz) is the fallback for both clusters. */
++	uint32_t boot_cfg0 = *(volatile uint32_t *)(c0 + 0x54);
++	IOLog("VINCE CLK: before c0 cfg %#x c1 cfg %#x\n", boot_cfg0, *(volatile uint32_t *)(c1 + 0x54));
++
++	if (target_mhz == 800) {
++		bool ok = vince_mux_set(c1, boot_cfg0);
++		IOLog("VINCE CLK: clusters kept at GPLL0 800 MHz%s\n", ok ? "" : ", c1 update stuck");
++		return;
+ 	}
+ 
+-	IOLog("VINCE CLK: APCS PLL locked (L=%u), both clusters set to A53 PLL (0x501)\n", l_val);
++	uint32_t l_val = 73; /* default 1401.6 MHz */
++	if (target_mhz == 1036) {
++		l_val = 54; /* 1036.8 MHz */
++	}
++
++	/* Cluster 0 PLL at 0x0b116000, cluster 1 PLL at 0x0b016000: lock a PLL before selecting it. */
++	const vm_offset_t mux[2] = { c0, c1 };
++	const uint32_t pll_phys[2] = { 0x0b116000, 0x0b016000 };
++	for (int c = 0; c < 2; c++) {
++		vm_offset_t pll = ml_io_map(pll_phys[c], 0x1000);
++		bool locked = pll && vince_apcs_pll_lock(pll, l_val);
++		bool switched = locked && vince_mux_set(mux[c], 0x501); /* src_sel = 5, div = 1 */
++		if (!switched) {
++			(void)vince_mux_set(mux[c], boot_cfg0);
++		}
++		IOLog("VINCE CLK: after c%d L=%u pll mode %#x cmd %#x cfg %#x: %s\n", c, l_val,
++		    pll ? *(volatile uint32_t *)(pll + 0x00) : 0,
++		    *(volatile uint32_t *)(mux[c] + 0x50), *(volatile uint32_t *)(mux[c] + 0x54),
++		    switched ? "A53 PLL" : (locked ? "mux stuck, GPLL0 requested" : "no lock, GPLL0 requested"));
++	}
+ }
+ static uint32_t gVinceBootRegistered;   /* the boot CPU finished processor_start */
+ static uint32_t gVinceStarted;
